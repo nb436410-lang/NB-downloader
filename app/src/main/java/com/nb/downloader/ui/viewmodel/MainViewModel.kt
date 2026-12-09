@@ -13,6 +13,7 @@ import com.nb.downloader.data.local.SettingsStore
 import com.nb.downloader.download.DownloadManager
 import com.nb.downloader.network.DetectedVideoInfo
 import com.nb.downloader.network.LinkDetectionResult
+import com.nb.downloader.network.LinkInspectionProgress
 import com.nb.downloader.network.VideoLinkDetector
 import com.nb.downloader.network.VideoQualityOption
 import com.nb.downloader.storage.LocalVideoItem
@@ -29,12 +30,19 @@ import kotlinx.coroutines.launch
 sealed class LinkCheckUiState {
     data object Idle : LinkCheckUiState()
     data object Checking : LinkCheckUiState()
+    data class FollowingRedirect(
+        val hop: Int,
+        val maxHops: Int,
+        val statusCode: Int,
+        val targetHost: String
+    ) : LinkCheckUiState()
     data class Detected(
         val info: DetectedVideoInfo,
         val selectedQuality: VideoQualityOption
     ) : LinkCheckUiState()
     data class Unsupported(val reason: String) : LinkCheckUiState()
-    data class Error(val message: String) : LinkCheckUiState()
+    data class AccessRestricted(val reason: String) : LinkCheckUiState()
+    data class Error(val title: String, val message: String) : LinkCheckUiState()
 }
 
 data class PlayerMediaItem(
@@ -139,7 +147,22 @@ class MainViewModel(
         }
         viewModelScope.launch {
             _linkCheckState.value = LinkCheckUiState.Checking
-            when (val result = linkDetector.detectLink(url)) {
+            val result = linkDetector.detectLink(url) { progress ->
+                when (progress) {
+                    is LinkInspectionProgress.CheckingLink -> {
+                        _linkCheckState.value = LinkCheckUiState.Checking
+                    }
+                    is LinkInspectionProgress.FollowingRedirect -> {
+                        _linkCheckState.value = LinkCheckUiState.FollowingRedirect(
+                            hop = progress.hop,
+                            maxHops = progress.maxHops,
+                            statusCode = progress.statusCode,
+                            targetHost = progress.targetHost
+                        )
+                    }
+                }
+            }
+            when (result) {
                 is LinkDetectionResult.Supported -> {
                     val preferred = settings.value.preferredQuality
                     val defaultOption = result.info.qualities.firstOrNull {
@@ -156,8 +179,14 @@ class MainViewModel(
                 is LinkDetectionResult.Unsupported -> {
                     _linkCheckState.value = LinkCheckUiState.Unsupported(result.reason)
                 }
+                is LinkDetectionResult.AccessRestricted -> {
+                    _linkCheckState.value = LinkCheckUiState.AccessRestricted(result.reason)
+                }
                 is LinkDetectionResult.Error -> {
-                    _linkCheckState.value = LinkCheckUiState.Error(result.message)
+                    _linkCheckState.value = LinkCheckUiState.Error(
+                        title = result.title,
+                        message = result.message
+                    )
                 }
             }
         }

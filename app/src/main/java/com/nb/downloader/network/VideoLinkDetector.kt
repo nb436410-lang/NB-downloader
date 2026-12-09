@@ -1,15 +1,13 @@
 package com.nb.downloader.network
 
-import android.net.Uri
 import com.nb.downloader.data.local.StreamType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.IOException
+import okhttp3.Response
 import java.net.URI
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 data class VideoQualityOption(
     val label: String,
@@ -25,24 +23,48 @@ data class VideoQualityOption(
 
 data class DetectedVideoInfo(
     val sourceUrl: String,
+    val resolvedUrl: String = sourceUrl,
     val title: String,
     val suggestedFileName: String,
     val streamType: StreamType,
     val mimeType: String,
     val durationSeconds: Double = -1.0,
     val supportsRange: Boolean = false,
+    val redirectCount: Int = 0,
     val qualities: List<VideoQualityOption>
 )
+
+sealed class LinkInspectionProgress {
+    data object CheckingLink : LinkInspectionProgress()
+    data class FollowingRedirect(
+        val hop: Int,
+        val maxHops: Int,
+        val statusCode: Int,
+        val targetHost: String
+    ) : LinkInspectionProgress()
+}
 
 sealed class LinkDetectionResult {
     data class Supported(val info: DetectedVideoInfo) : LinkDetectionResult()
     data class Unsupported(val reason: String) : LinkDetectionResult()
-    data class Error(val message: String) : LinkDetectionResult()
+    data class AccessRestricted(val reason: String) : LinkDetectionResult()
+    data class Error(val title: String, val message: String) : LinkDetectionResult()
 }
 
 class VideoLinkDetector(
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    httpClient: OkHttpClient = SafeRedirectResolver.defaultNoRedirectClient(),
+    private val allowCleartextHttp: Boolean = false,
+    private val maxRedirects: Int = SafeRedirectResolver.MAX_REDIRECT_HOPS
 ) {
+    private val redirectResolver = SafeRedirectResolver(
+        rawClient = httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build(),
+        maxHops = maxRedirects,
+        allowCleartextHttp = allowCleartextHttp
+    )
+
     companion object {
         private val URL_REGEX = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
@@ -50,6 +72,13 @@ class VideoLinkDetector(
         private val HLS_EXTENSIONS = setOf("m3u8")
 
         private val VIDEO_MIME_PREFIXES = listOf("video/")
+        private val WEBPAGE_MIMES = setOf(
+            "text/html",
+            "application/xhtml+xml",
+            "application/json",
+            "text/xml",
+            "application/xml"
+        )
         private val HLS_MIMES = listOf(
             "application/vnd.apple.mpegurl",
             "application/x-mpegurl",
@@ -75,12 +104,7 @@ class VideoLinkDetector(
             "twitter.com"
         )
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+        fun defaultHttpClient(): OkHttpClient = SafeRedirectResolver.defaultNoRedirectClient()
 
         fun extractUrlFromSharedText(rawText: String?): String? {
             if (rawText.isNullOrBlank()) return null
@@ -104,207 +128,368 @@ class VideoLinkDetector(
             ) {
                 return trimmed
             }
-            return runCatching {
-                URI(baseUrl).resolve(trimmed).toString()
-            }.getOrDefault(trimmed)
+            return SafeRedirectResolver.resolveRedirectUrl(baseUrl, trimmed)
+                ?: runCatching { URI(baseUrl).resolve(trimmed).toString() }.getOrDefault(trimmed)
         }
     }
 
-    suspend fun detectLink(rawInput: String): LinkDetectionResult = withContext(Dispatchers.IO) {
+    suspend fun detectLink(
+        rawInput: String,
+        onProgress: (LinkInspectionProgress) -> Unit = {}
+    ): LinkDetectionResult = withContext(Dispatchers.IO) {
         val candidate = extractUrlFromSharedText(rawInput) ?: rawInput.trim()
         if (candidate.isBlank()) {
-            return@withContext LinkDetectionResult.Unsupported("Please paste a valid video URL first.")
+            return@withContext LinkDetectionResult.Unsupported("Please paste a valid direct video or HLS (.m3u8) URL first.")
         }
 
-        val uri = runCatching { Uri.parse(candidate) }.getOrNull()
-        val scheme = uri?.scheme?.lowercase(Locale.US)
-        val host = uri?.host?.lowercase(Locale.US)
-
-        if (scheme == "http") {
-            return@withContext LinkDetectionResult.Unsupported(
-                "Insecure HTTP links are blocked for your security. Please provide an HTTPS direct MP4 or authorized HLS (.m3u8) URL."
-            )
-        }
-        if (scheme != "https" || host.isNullOrBlank()) {
+        val parsed = candidate.toHttpUrlOrNull()
+        if (parsed == null) {
             return@withContext LinkDetectionResult.Unsupported(
                 "Invalid link format. Enter a full HTTPS URL pointing to a direct MP4/video file or an authorized HLS (.m3u8) stream."
             )
         }
 
-        val lowerCandidate = candidate.lowercase(Locale.US)
-        if (PROTECTED_HOSTS.any { host == it || host.endsWith(".$it") || lowerCandidate.contains(it) }) {
+        if (!allowCleartextHttp && !parsed.isHttps) {
             return@withContext LinkDetectionResult.Unsupported(
-                "This platform does not provide direct unauthorized downloads. NB Downloader only supports public direct video URLs (MP4/WebM/MKV) and unencrypted authorized HLS (.m3u8) streams, and never bypasses DRM or platform protections."
+                "Insecure HTTP links are blocked for your security. Please provide an HTTPS direct MP4 or authorized HLS (.m3u8) URL."
             )
         }
 
-        val pathExt = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase(Locale.US).orEmpty()
+        if (isProtectedPlatformUrl(candidate, parsed.host)) {
+            return@withContext LinkDetectionResult.AccessRestricted(
+                "This platform restricts direct downloads. NB Downloader only supports public direct video URLs (MP4/WebM/MKV) and unencrypted authorized HLS (.m3u8) streams, and never bypasses DRM or platform protections."
+            )
+        }
 
-        try {
-            val probe = probeRemoteUrl(candidate)
-            val contentType = probe.contentType.substringBefore(';').trim().lowercase(Locale.US)
+        onProgress(LinkInspectionProgress.CheckingLink)
 
-            if (probe.responseCode == 401 || probe.responseCode == 403) {
-                return@withContext LinkDetectionResult.Unsupported(
-                    "Access denied (HTTP ${probe.responseCode}). This link requires authentication, a paywall, or authorization tokens."
-                )
-            }
-            if (probe.responseCode == 404) {
-                return@withContext LinkDetectionResult.Unsupported(
-                    "Media not found (HTTP 404). Please verify the URL is active and publicly reachable."
-                )
-            }
-            if (probe.responseCode !in 200..299 && probe.responseCode != 206) {
-                return@withContext LinkDetectionResult.Error(
-                    "Server returned HTTP ${probe.responseCode}. Unable to inspect this media source."
-                )
-            }
-
-            val isHls = pathExt in HLS_EXTENSIONS ||
-                HLS_MIMES.any { contentType.contains(it) } ||
-                probe.finalUrl.lowercase(Locale.US).substringBefore('?').endsWith(".m3u8")
-
-            if (isHls) {
-                return@withContext inspectHlsPlaylist(probe.finalUrl)
-            }
-
-            val isDirectVideo = VIDEO_MIME_PREFIXES.any { contentType.startsWith(it) } ||
-                (contentType == "application/octet-stream" && pathExt in VIDEO_EXTENSIONS) ||
-                (contentType.isBlank() && pathExt in VIDEO_EXTENSIONS)
-
-            if (isDirectVideo) {
-                val fileName = deriveFileName(
-                    url = probe.finalUrl,
-                    contentDisposition = probe.contentDisposition,
-                    fallbackExt = extensionFromMime(contentType, pathExt)
-                )
-                val title = fileName.substringBeforeLast('.')
-                    .replace('_', ' ')
-                    .replace('-', ' ')
-                    .trim()
-                    .ifBlank { "Direct Video" }
-
-                val streamType = if (contentType == "video/mp4" || fileName.endsWith(".mp4", true)) {
-                    StreamType.DIRECT_MP4
-                } else {
-                    StreamType.DIRECT_VIDEO
-                }
-
-                val mime = if (contentType.startsWith("video/")) contentType else "video/mp4"
-                val quality = VideoQualityOption(
-                    label = "Original",
-                    streamUrl = probe.finalUrl,
-                    estimatedSizeBytes = probe.contentLength,
-                    mimeType = mime,
-                    streamType = streamType,
-                    supportsRange = probe.supportsRange
-                )
-                return@withContext LinkDetectionResult.Supported(
-                    DetectedVideoInfo(
-                        sourceUrl = candidate,
-                        title = title,
-                        suggestedFileName = fileName,
-                        streamType = streamType,
-                        mimeType = mime,
-                        supportsRange = probe.supportsRange,
-                        qualities = listOf(quality)
+        val probeOutcome = probeRemoteUrl(
+            url = candidate,
+            onRedirect = { hop, statusCode, targetUrl ->
+                val host = targetUrl.toHttpUrlOrNull()?.host ?: targetUrl
+                onProgress(
+                    LinkInspectionProgress.FollowingRedirect(
+                        hop = hop,
+                        maxHops = maxRedirects,
+                        statusCode = statusCode,
+                        targetHost = host
                     )
                 )
             }
+        )
 
-            LinkDetectionResult.Unsupported(
-                "Unsupported content type (${contentType.ifBlank { "webpage/unknown" }}). Please provide a direct MP4/WebM/MKV video URL or an authorized HLS (.m3u8) playlist URL."
-            )
-        } catch (e: IOException) {
-            LinkDetectionResult.Error("Network error while checking link: ${e.message ?: "Unable to reach server"}")
-        } catch (e: Exception) {
-            LinkDetectionResult.Error("Could not analyze link: ${e.message ?: "Unexpected error"}")
+        val probe = when (probeOutcome) {
+            is ProbeOutcome.Failure -> return@withContext probeOutcome.result
+            is ProbeOutcome.Success -> probeOutcome.data
         }
+
+        val finalParsed = probe.finalUrl.toHttpUrlOrNull()
+        if (finalParsed != null && isProtectedPlatformUrl(probe.finalUrl, finalParsed.host)) {
+            return@withContext LinkDetectionResult.AccessRestricted(
+                "This link redirected to a protected platform (${finalParsed.host}) that does not provide direct unauthorized downloads."
+            )
+        }
+
+        val contentType = probe.contentType.substringBefore(';').trim().lowercase(Locale.US)
+
+        when (probe.responseCode) {
+            401, 403 -> {
+                return@withContext LinkDetectionResult.AccessRestricted(
+                    "Access restricted (HTTP ${probe.responseCode}). This media requires authentication, valid authorization, or a subscription."
+                )
+            }
+            404 -> {
+                return@withContext LinkDetectionResult.Error(
+                    title = "Source Not Found",
+                    message = "The media URL returned HTTP 404 (Not Found). Verify the link is active and publicly reachable."
+                )
+            }
+            410 -> {
+                return@withContext LinkDetectionResult.Error(
+                    title = "Link Expired",
+                    message = "This media link has expired or been permanently removed (HTTP 410 Gone)."
+                )
+            }
+            429 -> {
+                return@withContext LinkDetectionResult.Error(
+                    title = "Too Many Requests",
+                    message = "The source server temporarily rate-limited requests (HTTP 429). Please try again shortly."
+                )
+            }
+            in 500..599 -> {
+                return@withContext LinkDetectionResult.Error(
+                    title = "Source Server Unavailable",
+                    message = "The remote server encountered an error (HTTP ${probe.responseCode}). Please try again later."
+                )
+            }
+        }
+
+        if (probe.responseCode !in 200..299 && probe.responseCode != 206) {
+            return@withContext LinkDetectionResult.Error(
+                title = "Unable to Inspect Media",
+                message = "The server responded with unexpected status HTTP ${probe.responseCode} after ${probe.redirectCount} redirect(s)."
+            )
+        }
+
+        // Never assume a webpage URL is a direct video URL
+        if (contentType in WEBPAGE_MIMES) {
+            return@withContext LinkDetectionResult.Unsupported(
+                "This link points to a webpage ($contentType), not a direct downloadable video file. Paste a direct MP4/WebM/MKV file URL or an authorized HLS (.m3u8) playlist URL."
+            )
+        }
+
+        val finalPathExt = extractExtensionFromUrl(probe.finalUrl)
+        val dispositionExt = extractExtensionFromContentDisposition(probe.contentDisposition)
+        val effectiveExt = dispositionExt.ifBlank { finalPathExt }
+
+        val isHls = effectiveExt in HLS_EXTENSIONS ||
+            HLS_MIMES.any { contentType.contains(it) } ||
+            probe.finalUrl.lowercase(Locale.US).substringBefore('?').endsWith(".m3u8")
+
+        if (isHls) {
+            return@withContext inspectHlsPlaylist(
+                sourceUrl = candidate,
+                playlistUrl = probe.finalUrl,
+                initialRedirects = probe.redirectCount
+            )
+        }
+
+        val isDirectVideo = VIDEO_MIME_PREFIXES.any { contentType.startsWith(it) } ||
+            (contentType == "application/octet-stream" && effectiveExt in VIDEO_EXTENSIONS) ||
+            (contentType.isBlank() && effectiveExt in VIDEO_EXTENSIONS)
+
+        if (isDirectVideo) {
+            val fileName = deriveFileName(
+                url = probe.finalUrl,
+                contentDisposition = probe.contentDisposition,
+                fallbackExt = extensionFromMime(contentType, effectiveExt)
+            )
+            val title = fileName.substringBeforeLast('.')
+                .replace('_', ' ')
+                .replace('-', ' ')
+                .trim()
+                .ifBlank { "Direct Video" }
+
+            val streamType = if (contentType == "video/mp4" || fileName.endsWith(".mp4", true)) {
+                StreamType.DIRECT_MP4
+            } else {
+                StreamType.DIRECT_VIDEO
+            }
+
+            val mime = if (contentType.startsWith("video/")) contentType else mimeFromExtension(effectiveExt)
+            val quality = VideoQualityOption(
+                label = "Original",
+                streamUrl = probe.finalUrl,
+                estimatedSizeBytes = probe.contentLength,
+                mimeType = mime,
+                streamType = streamType,
+                supportsRange = probe.supportsRange
+            )
+            return@withContext LinkDetectionResult.Supported(
+                DetectedVideoInfo(
+                    sourceUrl = candidate,
+                    resolvedUrl = probe.finalUrl,
+                    title = title,
+                    suggestedFileName = fileName,
+                    streamType = streamType,
+                    mimeType = mime,
+                    supportsRange = probe.supportsRange,
+                    redirectCount = probe.redirectCount,
+                    qualities = listOf(quality)
+                )
+            )
+        }
+
+        LinkDetectionResult.Unsupported(
+            "Unsupported source content type (${contentType.ifBlank { "unknown" }}). NB Downloader supports direct MP4/WebM/MKV video URLs and authorized unencrypted HLS (.m3u8) streams."
+        )
     }
 
-    private data class ProbeResponse(
+    private data class ProbeData(
         val finalUrl: String,
         val responseCode: Int,
         val contentType: String,
         val contentLength: Long,
         val supportsRange: Boolean,
-        val contentDisposition: String?
+        val contentDisposition: String?,
+        val redirectCount: Int
     )
 
-    private fun probeRemoteUrl(url: String): ProbeResponse {
-        val headRequest = Request.Builder()
-            .url(url)
-            .head()
-            .header("User-Agent", "NBDownloader/1.0 (Android)")
-            .build()
+    private sealed class ProbeOutcome {
+        data class Success(val data: ProbeData) : ProbeOutcome()
+        data class Failure(val result: LinkDetectionResult) : ProbeOutcome()
+    }
 
-        httpClient.newCall(headRequest).execute().use { response ->
-            val code = response.code
-            if (code in 200..299) {
-                val length = response.header("Content-Length")?.toLongOrNull() ?: -1L
-                val acceptRanges = response.header("Accept-Ranges").orEmpty()
-                return ProbeResponse(
-                    finalUrl = response.request.url.toString(),
-                    responseCode = code,
-                    contentType = response.header("Content-Type").orEmpty(),
-                    contentLength = length,
-                    supportsRange = acceptRanges.contains("bytes", ignoreCase = true) && length > 0L,
-                    contentDisposition = response.header("Content-Disposition")
-                )
+    private fun probeRemoteUrl(
+        url: String,
+        onRedirect: (hop: Int, statusCode: Int, targetUrl: String) -> Unit
+    ): ProbeOutcome {
+        var totalRedirects = 0
+        var lastResolvedUrl = url
+
+        // 1. Try HEAD first (lightweight metadata check)
+        val headOutcome = redirectResolver.executeWithRedirects(
+            initialUrl = url,
+            initialMethod = "HEAD",
+            onRedirect = { hop, code, target ->
+                totalRedirects = hop
+                onRedirect(hop, code, target)
             }
-            if (code == 401 || code == 403 || code == 404) {
-                return ProbeResponse(
-                    finalUrl = response.request.url.toString(),
-                    responseCode = code,
-                    contentType = response.header("Content-Type").orEmpty(),
-                    contentLength = -1L,
-                    supportsRange = false,
-                    contentDisposition = null
-                )
+        )
+
+        when (headOutcome) {
+            is SafeHttpOutcome.Failure -> {
+                return ProbeOutcome.Failure(mapRedirectFailure(headOutcome))
+            }
+            is SafeHttpOutcome.Success -> {
+                lastResolvedUrl = headOutcome.finalUrl
+                totalRedirects = headOutcome.redirectCount
+                val headProbe = headOutcome.response.use { res ->
+                    extractProbeData(res, headOutcome.finalUrl, headOutcome.redirectCount)
+                }
+                val headNeedsGetFallback = headProbe.responseCode in setOf(400, 403, 405, 501) ||
+                    (headProbe.responseCode in 200..299 && headProbe.contentType.isBlank() && headProbe.contentLength <= 0L)
+
+                if (!headNeedsGetFallback) {
+                    return ProbeOutcome.Success(headProbe)
+                }
             }
         }
 
-        // Fallback to a 1-byte Range GET when servers reject HEAD (e.g., 405 Method Not Allowed)
-        val rangeGet = Request.Builder()
-            .url(url)
-            .get()
-            .header("Range", "bytes=0-1")
-            .header("User-Agent", "NBDownloader/1.0 (Android)")
-            .build()
-
-        httpClient.newCall(rangeGet).execute().use { response ->
-            val contentRange = response.header("Content-Range")
-            val totalFromRange = contentRange?.substringAfter('/')?.toLongOrNull() ?: -1L
-            val length = if (totalFromRange > 0L) {
-                totalFromRange
-            } else {
-                response.header("Content-Length")?.toLongOrNull() ?: -1L
+        // 2. Fallback to GET with Range: bytes=0-1 when HEAD is unsupported or incomplete
+        val rangeOutcome = redirectResolver.executeWithRedirects(
+            initialUrl = lastResolvedUrl,
+            initialMethod = "GET",
+            initialHeaders = mapOf("Range" to "bytes=0-1"),
+            onRedirect = { hop, code, target ->
+                onRedirect(totalRedirects + hop, code, target)
             }
-            val supportsRange = response.code == 206 ||
-                response.header("Accept-Ranges").orEmpty().contains("bytes", ignoreCase = true)
-            return ProbeResponse(
-                finalUrl = response.request.url.toString(),
-                responseCode = response.code,
-                contentType = response.header("Content-Type").orEmpty(),
-                contentLength = length,
-                supportsRange = supportsRange && length > 0L,
-                contentDisposition = response.header("Content-Disposition")
+        )
+
+        when (rangeOutcome) {
+            is SafeHttpOutcome.Failure -> {
+                return ProbeOutcome.Failure(mapRedirectFailure(rangeOutcome))
+            }
+            is SafeHttpOutcome.Success -> {
+                lastResolvedUrl = rangeOutcome.finalUrl
+                val combinedRedirects = totalRedirects + rangeOutcome.redirectCount
+                val rangeProbe = rangeOutcome.response.use { res ->
+                    extractProbeData(res, rangeOutcome.finalUrl, combinedRedirects)
+                }
+                val rangeRejected = rangeProbe.responseCode in setOf(400, 416, 501)
+                if (!rangeRejected) {
+                    return ProbeOutcome.Success(rangeProbe)
+                }
+            }
+        }
+
+        // 3. Final fallback: plain streaming GET (inspect headers and immediately close body)
+        val streamOutcome = redirectResolver.executeWithRedirects(
+            initialUrl = lastResolvedUrl,
+            initialMethod = "GET",
+            onRedirect = { hop, code, target ->
+                onRedirect(totalRedirects + hop, code, target)
+            }
+        )
+
+        return when (streamOutcome) {
+            is SafeHttpOutcome.Failure -> ProbeOutcome.Failure(mapRedirectFailure(streamOutcome))
+            is SafeHttpOutcome.Success -> {
+                val combinedRedirects = totalRedirects + streamOutcome.redirectCount
+                val data = streamOutcome.response.use { res ->
+                    extractProbeData(res, streamOutcome.finalUrl, combinedRedirects)
+                }
+                ProbeOutcome.Success(data)
+            }
+        }
+    }
+
+    private fun extractProbeData(response: Response, finalUrl: String, redirectCount: Int): ProbeData {
+        val contentRange = response.header("Content-Range")
+        val totalFromRange = contentRange?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
+        val contentLengthHeader = response.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+        val length = when {
+            totalFromRange > 0L -> totalFromRange
+            response.code != 206 && contentLengthHeader > 0L -> contentLengthHeader
+            else -> -1L
+        }
+        val acceptRanges = response.header("Accept-Ranges").orEmpty()
+        val supportsRange = (response.code == 206 || acceptRanges.contains("bytes", ignoreCase = true)) && length > 0L
+
+        return ProbeData(
+            finalUrl = finalUrl,
+            responseCode = response.code,
+            contentType = response.header("Content-Type").orEmpty(),
+            contentLength = length,
+            supportsRange = supportsRange,
+            contentDisposition = response.header("Content-Disposition"),
+            redirectCount = redirectCount
+        )
+    }
+
+    private fun mapRedirectFailure(failure: SafeHttpOutcome.Failure): LinkDetectionResult {
+        return when (failure.errorType) {
+            RedirectErrorType.TOO_MANY_REDIRECTS -> LinkDetectionResult.Error(
+                title = "Too Many Redirects",
+                message = failure.message
+            )
+            RedirectErrorType.REDIRECT_LOOP -> LinkDetectionResult.Error(
+                title = "Redirect Loop Detected",
+                message = failure.message
+            )
+            RedirectErrorType.MISSING_LOCATION,
+            RedirectErrorType.INVALID_REDIRECT_URL -> LinkDetectionResult.Error(
+                title = "Invalid Redirect Response",
+                message = failure.message
+            )
+            RedirectErrorType.INSECURE_REDIRECT -> LinkDetectionResult.Unsupported(failure.message)
+            RedirectErrorType.TIMEOUT -> LinkDetectionResult.Error(
+                title = "Connection Timed Out",
+                message = failure.message
+            )
+            RedirectErrorType.SSL_ERROR -> LinkDetectionResult.Error(
+                title = "SSL Verification Failed",
+                message = failure.message
+            )
+            RedirectErrorType.UNREACHABLE,
+            RedirectErrorType.NETWORK_ERROR -> LinkDetectionResult.Error(
+                title = "Source Unreachable",
+                message = failure.message
             )
         }
     }
 
-    private fun inspectHlsPlaylist(playlistUrl: String): LinkDetectionResult {
-        val request = Request.Builder()
-            .url(playlistUrl)
-            .get()
-            .header("User-Agent", "NBDownloader/1.0 (Android)")
-            .build()
-
-        val bodyText = httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                return LinkDetectionResult.Error("Unable to load HLS manifest (HTTP ${response.code}).")
+    private fun inspectHlsPlaylist(
+        sourceUrl: String,
+        playlistUrl: String,
+        initialRedirects: Int
+    ): LinkDetectionResult {
+        val outcome = redirectResolver.executeWithRedirects(
+            initialUrl = playlistUrl,
+            initialMethod = "GET"
+        )
+        val (resolvedPlaylistUrl, totalRedirects, bodyText) = when (outcome) {
+            is SafeHttpOutcome.Failure -> return mapRedirectFailure(outcome)
+            is SafeHttpOutcome.Success -> {
+                outcome.response.use { res ->
+                    if (res.code == 401 || res.code == 403) {
+                        return LinkDetectionResult.AccessRestricted(
+                            "Access restricted (HTTP ${res.code}) while fetching HLS playlist."
+                        )
+                    }
+                    if (!res.isSuccessful) {
+                        return LinkDetectionResult.Error(
+                            title = "HLS Playlist Unavailable",
+                            message = "Unable to load HLS manifest (HTTP ${res.code})."
+                        )
+                    }
+                    Triple(
+                        outcome.finalUrl,
+                        initialRedirects + outcome.redirectCount,
+                        res.body?.string().orEmpty()
+                    )
+                }
             }
-            response.body?.string().orEmpty()
         }
 
         if (!bodyText.contains("#EXTM3U")) {
@@ -312,13 +497,13 @@ class VideoLinkDetector(
         }
 
         if (isEncryptedHls(bodyText)) {
-            return LinkDetectionResult.Unsupported(
+            return LinkDetectionResult.AccessRestricted(
                 "This HLS stream uses encryption or DRM (#EXT-X-KEY). NB Downloader does not bypass DRM or encrypted streams."
             )
         }
 
         val lines = bodyText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val fileNameBase = deriveFileName(playlistUrl, null, "ts").substringBeforeLast('.')
+        val fileNameBase = deriveFileName(resolvedPlaylistUrl, null, "ts").substringBeforeLast('.')
         val title = fileNameBase.replace('_', ' ').replace('-', ' ').trim().ifBlank { "HLS Video Stream" }
 
         // Master playlist containing multiple quality variants
@@ -339,7 +524,7 @@ class VideoLinkDetector(
                         urlIndex++
                     }
                     if (urlIndex < lines.size) {
-                        val variantUrl = resolveRelativeUrl(playlistUrl, lines[urlIndex])
+                        val variantUrl = resolveRelativeUrl(resolvedPlaylistUrl, lines[urlIndex])
                         val label = mapHeightToQualityLabel(height)
                         parsedVariants += VideoQualityOption(
                             label = label,
@@ -361,11 +546,10 @@ class VideoLinkDetector(
                 return LinkDetectionResult.Unsupported("No downloadable video variants were declared in this HLS master playlist.")
             }
 
-            // Probe the first variant playlist for total duration & encryption check
             val firstVariant = parsedVariants.first()
             val variantProbe = probeHlsMediaPlaylist(firstVariant.streamUrl)
             if (variantProbe.isEncrypted) {
-                return LinkDetectionResult.Unsupported(
+                return LinkDetectionResult.AccessRestricted(
                     "This HLS variant stream is encrypted or DRM-protected. NB Downloader only downloads unencrypted authorized streams."
                 )
             }
@@ -392,13 +576,15 @@ class VideoLinkDetector(
 
             return LinkDetectionResult.Supported(
                 DetectedVideoInfo(
-                    sourceUrl = playlistUrl,
+                    sourceUrl = sourceUrl,
+                    resolvedUrl = resolvedPlaylistUrl,
                     title = title,
                     suggestedFileName = "$fileNameBase.ts",
                     streamType = StreamType.HLS_M3U8,
                     mimeType = "video/mp2t",
                     durationSeconds = durationSec,
                     supportsRange = false,
+                    redirectCount = totalRedirects,
                     qualities = allOptions
                 )
             )
@@ -413,7 +599,7 @@ class VideoLinkDetector(
 
         val singleOption = VideoQualityOption(
             label = "Original",
-            streamUrl = playlistUrl,
+            streamUrl = resolvedPlaylistUrl,
             estimatedSizeBytes = -1L,
             mimeType = "video/mp2t",
             streamType = StreamType.HLS_M3U8,
@@ -422,13 +608,15 @@ class VideoLinkDetector(
 
         return LinkDetectionResult.Supported(
             DetectedVideoInfo(
-                sourceUrl = playlistUrl,
+                sourceUrl = sourceUrl,
+                resolvedUrl = resolvedPlaylistUrl,
                 title = title,
                 suggestedFileName = "$fileNameBase.ts",
                 streamType = StreamType.HLS_M3U8,
                 mimeType = "video/mp2t",
                 durationSeconds = durationSec,
                 supportsRange = false,
+                redirectCount = totalRedirects,
                 qualities = listOf(singleOption)
             )
         )
@@ -437,20 +625,25 @@ class VideoLinkDetector(
     private data class HlsMediaProbe(val durationSeconds: Double, val isEncrypted: Boolean)
 
     private fun probeHlsMediaPlaylist(mediaPlaylistUrl: String): HlsMediaProbe {
-        return runCatching {
-            val req = Request.Builder()
-                .url(mediaPlaylistUrl)
-                .get()
-                .header("User-Agent", "NBDownloader/1.0 (Android)")
-                .build()
-            httpClient.newCall(req).execute().use { res ->
+        return when (val outcome = redirectResolver.executeWithRedirects(mediaPlaylistUrl, "GET")) {
+            is SafeHttpOutcome.Failure -> HlsMediaProbe(-1.0, false)
+            is SafeHttpOutcome.Success -> outcome.response.use { res ->
                 if (!res.isSuccessful) return@use HlsMediaProbe(-1.0, false)
                 val body = res.body?.string().orEmpty()
-                val encrypted = isEncryptedHls(body)
-                val duration = sumHlsDuration(body.lines().map { it.trim() })
-                HlsMediaProbe(duration, encrypted)
+                HlsMediaProbe(
+                    durationSeconds = sumHlsDuration(body.lines().map { it.trim() }),
+                    isEncrypted = isEncryptedHls(body)
+                )
             }
-        }.getOrDefault(HlsMediaProbe(-1.0, false))
+        }
+    }
+
+    private fun isProtectedPlatformUrl(fullUrl: String, host: String): Boolean {
+        val lowerHost = host.lowercase(Locale.US)
+        val lowerUrl = fullUrl.lowercase(Locale.US)
+        return PROTECTED_HOSTS.any { blocked ->
+            lowerHost == blocked || lowerHost.endsWith(".$blocked") || lowerUrl.contains(blocked)
+        }
     }
 
     private fun isEncryptedHls(playlistContent: String): Boolean {
@@ -471,6 +664,23 @@ class VideoLinkDetector(
         return if (total > 0.0) total else -1.0
     }
 
+    private fun extractExtensionFromUrl(url: String): String {
+        val lastSegment = url.toHttpUrlOrNull()?.pathSegments?.lastOrNull().orEmpty()
+        return if (lastSegment.contains('.')) {
+            lastSegment.substringAfterLast('.').lowercase(Locale.US)
+        } else {
+            ""
+        }
+    }
+
+    private fun extractExtensionFromContentDisposition(contentDisposition: String?): String {
+        if (contentDisposition.isNullOrBlank()) return ""
+        val match = Regex("""filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
+            .find(contentDisposition)
+        val name = match?.groupValues?.get(1)?.trim().orEmpty()
+        return if (name.contains('.')) name.substringAfterLast('.').lowercase(Locale.US) else ""
+    }
+
     private fun deriveFileName(url: String, contentDisposition: String?, fallbackExt: String): String {
         if (!contentDisposition.isNullOrBlank()) {
             val match = Regex("""filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
@@ -480,11 +690,11 @@ class VideoLinkDetector(
                 return extracted
             }
         }
-        val segment = Uri.parse(url).lastPathSegment?.substringBefore('?')
+        val segment = url.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf { it.isNotBlank() }
         return if (!segment.isNullOrBlank() && segment.contains('.')) {
             segment
         } else {
-            val base = segment?.takeIf { it.isNotBlank() } ?: "NB_Video_${System.currentTimeMillis()}"
+            val base = segment ?: "NB_Video_${System.currentTimeMillis()}"
             "$base.$fallbackExt"
         }
     }
@@ -496,5 +706,13 @@ class VideoLinkDetector(
         mime.contains("quicktime") -> "mov"
         mime.contains("mp2t") -> "ts"
         else -> "mp4"
+    }
+
+    private fun mimeFromExtension(ext: String): String = when (ext.lowercase(Locale.US)) {
+        "webm" -> "video/webm"
+        "mkv" -> "video/x-matroska"
+        "mov" -> "video/quicktime"
+        "ts" -> "video/mp2t"
+        else -> "video/mp4"
     }
 }

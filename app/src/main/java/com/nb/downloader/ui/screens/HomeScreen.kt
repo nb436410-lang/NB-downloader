@@ -38,10 +38,12 @@ import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -323,12 +325,15 @@ fun HomeScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    val isInspecting = linkCheckState is LinkCheckUiState.Checking ||
+                        linkCheckState is LinkCheckUiState.FollowingRedirect
+
                     Button(
                         onClick = {
                             keyboardController?.hide()
                             onCheckLink()
                         },
-                        enabled = linkInput.isNotBlank() && linkCheckState !is LinkCheckUiState.Checking,
+                        enabled = linkInput.isNotBlank() && !isInspecting,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
@@ -341,22 +346,34 @@ fun HomeScreen(
                             disabledContentColor = TextMuted
                         )
                     ) {
-                        if (linkCheckState is LinkCheckUiState.Checking) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = ObsidianBlack
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Analyzing Stream...", fontWeight = FontWeight.Bold)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Check Link", fontWeight = FontWeight.Bold)
+                        when (linkCheckState) {
+                            is LinkCheckUiState.Checking -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = ObsidianBlack
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Checking Link...", fontWeight = FontWeight.Bold)
+                            }
+                            is LinkCheckUiState.FollowingRedirect -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = ObsidianBlack
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Following Redirect (${linkCheckState.hop}/${linkCheckState.maxHops})...", fontWeight = FontWeight.Bold)
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Check Link", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
@@ -400,11 +417,58 @@ fun HomeScreen(
                         }
 
                         is LinkCheckUiState.Checking -> {
-                            NeonGlassCard {
+                            NeonGlassCard(modifier = Modifier.testTag("checking_link_card")) {
                                 Text(
-                                    text = "Inspecting remote headers and stream variants...",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "Checking link...",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = NeonCyan
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Inspecting remote headers, Content-Type, and available media streams...",
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = IceCyan
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                    color = NeonCyan,
+                                    trackColor = ElevatedPanel
+                                )
+                            }
+                        }
+
+                        is LinkCheckUiState.FollowingRedirect -> {
+                            NeonGlassCard(
+                                highlighted = true,
+                                modifier = Modifier.testTag("following_redirect_card")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SwapHoriz,
+                                        contentDescription = "Following redirect",
+                                        tint = NeonCyan,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = "Following redirect (${state.hop}/${state.maxHops})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = NeonCyan
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "HTTP ${state.statusCode} → ${state.targetHost}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = IceCyan,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
                                 LinearProgressIndicator(
@@ -434,7 +498,7 @@ fun HomeScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.WarningAmber,
-                                        contentDescription = "Unsupported link warning",
+                                        contentDescription = "Unsupported source",
                                         tint = WarningAmber,
                                         modifier = Modifier.size(24.dp)
                                     )
@@ -443,6 +507,43 @@ fun HomeScreen(
                                             text = "Unsupported Source",
                                             style = MaterialTheme.typography.titleSmall,
                                             color = WarningAmber
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = state.reason,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        is LinkCheckUiState.AccessRestricted -> {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("access_restricted_banner"),
+                                shape = MaterialTheme.shapes.large,
+                                color = ErrorContainer,
+                                border = BorderStroke(1.dp, ErrorCoral.copy(alpha = 0.7f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Access restricted",
+                                        tint = ErrorCoral,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "Access Restricted",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = ErrorCoral
                                         )
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
@@ -477,7 +578,7 @@ fun HomeScreen(
                                     )
                                     Column {
                                         Text(
-                                            text = "Link Inspection Failed",
+                                            text = state.title,
                                             style = MaterialTheme.typography.titleSmall,
                                             color = ErrorCoral
                                         )
@@ -503,12 +604,16 @@ fun HomeScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.CheckCircle,
-                                        contentDescription = "Verified media link",
+                                        contentDescription = "Source detected",
                                         tint = SuccessMint,
                                         modifier = Modifier.size(20.dp)
                                     )
                                     Text(
-                                        text = "Verified Media Source",
+                                        text = if (state.info.streamType == StreamType.HLS_M3U8) {
+                                            "Source Detected • Authorized HLS Stream"
+                                        } else {
+                                            "Source Detected • Direct Media Available"
+                                        },
                                         style = MaterialTheme.typography.labelLarge,
                                         color = SuccessMint
                                     )
@@ -538,6 +643,13 @@ fun HomeScreen(
                                         label = if (state.selectedQuality.supportsRange) "PAUSE/RESUME OK" else "SINGLE-PASS",
                                         accent = if (state.selectedQuality.supportsRange) SuccessMint else WarningAmber
                                     )
+                                    if (state.info.redirectCount > 0) {
+                                        TechSpecChip(
+                                            label = "REDIRECTED (${state.info.redirectCount} HOP${if (state.info.redirectCount > 1) "S" else ""})",
+                                            icon = Icons.Default.SwapHoriz,
+                                            accent = IceCyan
+                                        )
+                                    }
                                     if (state.info.durationSeconds > 0.0) {
                                         TechSpecChip(
                                             label = StorageManager.formatDuration((state.info.durationSeconds * 1000).toLong()),

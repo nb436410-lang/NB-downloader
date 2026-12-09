@@ -19,18 +19,16 @@ import com.nb.downloader.R
 import com.nb.downloader.data.local.DownloadRecord
 import com.nb.downloader.data.local.DownloadStatus
 import com.nb.downloader.data.local.StreamType
+import com.nb.downloader.network.SafeHttpOutcome
+import com.nb.downloader.network.SafeRedirectResolver
 import com.nb.downloader.network.VideoLinkDetector
 import com.nb.downloader.storage.StorageManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 class DownloadWorker(
     appContext: Context,
@@ -43,12 +41,12 @@ class DownloadWorker(
         private const val PROGRESS_EMIT_INTERVAL_MS = 450L
     }
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val redirectResolver = SafeRedirectResolver(
+        rawClient = SafeRedirectResolver.defaultNoRedirectClient(
+            connectTimeoutSec = 25L,
+            readTimeoutSec = 60L
+        )
+    )
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val downloadId = inputData.getString(KEY_DOWNLOAD_ID) ?: return@withContext Result.failure()
@@ -172,27 +170,33 @@ class DownloadWorker(
         val existingBytes = if (tempFile.exists()) tempFile.length() else 0L
         val attemptResume = existingBytes > 0L && record.supportsRange
 
-        val requestBuilder = Request.Builder()
-            .url(record.mediaUrl)
-            .get()
-            .header("User-Agent", "NBDownloader/1.0 (Android)")
-
-        if (attemptResume) {
-            requestBuilder.header("Range", "bytes=$existingBytes-")
+        val headers = buildMap {
+            if (attemptResume) {
+                put("Range", "bytes=$existingBytes-")
+            }
         }
 
-        val call = httpClient.newCall(requestBuilder.build())
-        call.execute().use { response ->
-            if (response.code == 416 && existingBytes > 0L && existingBytes == record.totalBytes) {
+        val outcome = redirectResolver.executeWithRedirects(
+            initialUrl = record.mediaUrl,
+            initialMethod = "GET",
+            initialHeaders = headers
+        )
+        val response = when (outcome) {
+            is SafeHttpOutcome.Failure -> throw IOException(outcome.message)
+            is SafeHttpOutcome.Success -> outcome.response
+        }
+
+        response.use { res ->
+            if (res.code == 416 && existingBytes > 0L && existingBytes == record.totalBytes) {
                 return existingBytes
             }
-            if (!response.isSuccessful && response.code != 206) {
-                throw IOException("Server returned HTTP ${response.code}")
+            if (!res.isSuccessful && res.code != 206) {
+                throw IOException("Server returned HTTP ${res.code}")
             }
 
-            val isPartial = response.code == 206 && attemptResume
-            val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
-            val totalFromRange = response.header("Content-Range")
+            val isPartial = res.code == 206 && attemptResume
+            val contentLength = res.header("Content-Length")?.toLongOrNull() ?: -1L
+            val totalFromRange = res.header("Content-Range")
                 ?.substringAfter('/')
                 ?.toLongOrNull() ?: -1L
 
@@ -205,10 +209,10 @@ class DownloadWorker(
             }
 
             val serverSupportsRange = isPartial ||
-                (response.header("Accept-Ranges").orEmpty().contains("bytes", ignoreCase = true) && totalBytes > 0L) ||
+                (res.header("Accept-Ranges").orEmpty().contains("bytes", ignoreCase = true) && totalBytes > 0L) ||
                 record.supportsRange
 
-            val body = response.body ?: throw IOException("Empty response stream from server")
+            val body = res.body ?: throw IOException("Empty response stream from server")
             var downloaded = if (isPartial) existingBytes else 0L
             var lastEmitTime = System.currentTimeMillis()
             var lastEmitBytes = downloaded
@@ -228,7 +232,6 @@ class DownloadWorker(
                     val buffer = ByteArray(32 * 1024)
                     while (true) {
                         if (isStopped) {
-                            call.cancel()
                             break
                         }
                         val read = input.read(buffer)
@@ -285,17 +288,18 @@ class DownloadWorker(
         notificationId: Int
     ): Long {
         val repository = NBDownloaderApp.from(applicationContext).downloadRepository
-        val manifestReq = Request.Builder()
-            .url(record.mediaUrl)
-            .get()
-            .header("User-Agent", "NBDownloader/1.0 (Android)")
-            .build()
-
-        val manifestText = httpClient.newCall(manifestReq).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Unable to fetch HLS playlist (HTTP ${response.code})")
+        val manifestOutcome = redirectResolver.executeWithRedirects(
+            initialUrl = record.mediaUrl,
+            initialMethod = "GET"
+        )
+        val (resolvedManifestUrl, manifestText) = when (manifestOutcome) {
+            is SafeHttpOutcome.Failure -> throw IOException(manifestOutcome.message)
+            is SafeHttpOutcome.Success -> manifestOutcome.response.use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Unable to fetch HLS playlist (HTTP ${response.code})")
+                }
+                manifestOutcome.finalUrl to response.body?.string().orEmpty()
             }
-            response.body?.string().orEmpty()
         }
 
         val encryptedRegex = Regex("""#EXT-X-KEY:.*METHOD=([^,\s]+)""", RegexOption.IGNORE_CASE)
@@ -306,7 +310,7 @@ class DownloadWorker(
         val segmentUrls = manifestText.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { VideoLinkDetector.resolveRelativeUrl(record.mediaUrl, it) }
+            .map { VideoLinkDetector.resolveRelativeUrl(resolvedManifestUrl, it) }
 
         if (segmentUrls.isEmpty()) {
             throw IOException("No downloadable media segments found in HLS playlist.")
@@ -321,13 +325,16 @@ class DownloadWorker(
             segmentUrls.forEachIndexed { index, segUrl ->
                 if (isStopped) return downloadedBytes
 
-                val segReq = Request.Builder()
-                    .url(segUrl)
-                    .get()
-                    .header("User-Agent", "NBDownloader/1.0 (Android)")
-                    .build()
+                val segOutcome = redirectResolver.executeWithRedirects(
+                    initialUrl = segUrl,
+                    initialMethod = "GET"
+                )
+                val segResponse = when (segOutcome) {
+                    is SafeHttpOutcome.Failure -> throw IOException("Segment ${index + 1}/${segmentUrls.size}: ${segOutcome.message}")
+                    is SafeHttpOutcome.Success -> segOutcome.response
+                }
 
-                httpClient.newCall(segReq).execute().use { segRes ->
+                segResponse.use { segRes ->
                     if (!segRes.isSuccessful) {
                         throw IOException("Failed loading HLS segment ${index + 1}/${segmentUrls.size} (HTTP ${segRes.code})")
                     }
