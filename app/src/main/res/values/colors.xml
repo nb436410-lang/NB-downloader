@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian_black">#FF000000</color>
+    <color name="deep_void">#FF04070D</color>
+    <color name="neon_cyan">#FF00F0FF</color>
+    <color name="electric_teal">#FF00B8CC</color>
+    <color name="surface_dark">#FF0C141F</color>
+</resources>

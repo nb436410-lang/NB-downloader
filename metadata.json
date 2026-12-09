@@ -1,0 +1,6 @@
+{
+  "name": "NB Downloader",
+  "description": "NB Downloader – All in One native Android video downloader and Media3 ExoPlayer by Nilesh Baria.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
